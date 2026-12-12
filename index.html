@@ -695,7 +695,7 @@ if(!window.THREE){ document.getElementById('fallback').style.display='grid'; ret
 var BACKEND_URL='https://script.google.com/macros/s/AKfycby-aDFnuOBPNQUQl-ro-1xKuAku3_gRKScko1cAyfjDS0fQ2B80eQOB66irj94dCXbJ/exec';
 var messages=[]; /* 共享留言 {name,text,color}，順序＝燈泡順序，上限 500 */
 var sharedFishRows=null; /* 後端本日釣魚榜（正規化後）；null＝還沒連上，先用本機榜 */
-var backendWarned=false, postingMsg=false, lastMsgSig='', lastFishSig='';
+var backendWarned=false, postingMsg=false, lastMsgSig='', lastFishSig='', lastFishDate='';
 var LS_HOUSE='kaishuan_xmas_houses_v1';
 var litHouses={};
 try{ litHouses=JSON.parse(localStorage.getItem(LS_HOUSE)||'{}'); }catch(e){ litHouses={}; }
@@ -4772,9 +4772,21 @@ function applyShared(data){
   }
   var fishSig=Array.isArray(data.fishBoard)?JSON.stringify(data.fishBoard):null;
   if(fishSig!==null && fishSig!==lastFishSig){
-    lastFishSig=fishSig;
-    sharedFishRows=normalizeFishBoard(data.fishBoard);
-    if(typeof renderFishBoard==='function') renderFishBoard();
+    var newFishRows=normalizeFishBoard(data.fishBoard);
+    var newFishDate=(typeof data.fishDate==='string')?data.fishDate:'';
+    var fishDayChanged=!!(newFishDate && lastFishDate && newFishDate!==lastFishDate);
+    /* 後端暫時回空榜（或讀榜異常）時不要把現有榜單清掉，畫面會先
+       閃出人名又消失；只有換日（fishDate 變了）才接受空榜重置。
+       本機今天的成績另外在 fishBoardRows() 合併顯示，後端回空也
+       不會讓自己釣到的名字消失。 */
+    if(newFishRows.length===0 && sharedFishRows && sharedFishRows.length>0 && !fishDayChanged){
+      /* 保留 sharedFishRows 與 lastFishSig，下一輪輪詢再確認 */
+    }else{
+      lastFishSig=fishSig;
+      sharedFishRows=newFishRows;
+      if(newFishDate) lastFishDate=newFishDate;
+      if(typeof renderFishBoard==='function') renderFishBoard();
+    }
   }
   return true;
 }
@@ -4792,7 +4804,7 @@ function syncShared(){
     timer=setTimeout(function(){ ctrl.abort(); },20000); /* 卡住的請求不擋後續輪詢 */
   }
   function done(){ syncInFlight=false; if(timer) clearTimeout(timer); }
-  return fetch(BACKEND_URL,opts)
+  return fetch(BACKEND_URL+'?t='+Date.now(),opts) /* 加時間戳避免拿到快取的舊榜單 */
     .then(function(r){ if(!r.ok) throw new Error('GET '+r.status); return r.json(); })
     .then(function(d){ backendWarned=false; applyShared(d); return d; })
     .catch(function(err){ backendFailToast(); throw err; })
@@ -4800,7 +4812,7 @@ function syncShared(){
 }
 /* Apps Script 不處理 CORS preflight：body 是 JSON，Content-Type 用 text/plain */
 function postJSON(payload){
-  return fetch(BACKEND_URL,{method:'POST',
+  return fetch(BACKEND_URL,{method:'POST',keepalive:true, /* 切走頁面也盡量送完 */
       headers:{'Content-Type':'text/plain;charset=utf-8'},
       body:JSON.stringify(payload)})
     .then(function(r){ if(!r.ok) throw new Error('POST '+r.status); return r.text(); })
@@ -5437,7 +5449,7 @@ function fishSvg(fish, uid, silhouette){
 
 /* ---- 釣魚資料（本機儲存；圖鑑長存，排行榜只算今天） ---- */
 var LS_FISH='kaishuan_fish_v1';
-var fishData={name:'', dex:{}, total:0, days:{}};
+var fishData={name:'', dex:{}, total:0, days:{}, pending:[]};
 try{
   var savedFish=JSON.parse(localStorage.getItem(LS_FISH)||'null');
   if(savedFish && typeof savedFish==='object'){
@@ -5445,6 +5457,8 @@ try{
     fishData.dex=(savedFish.dex&&typeof savedFish.dex==='object')?savedFish.dex:{};
     fishData.total=savedFish.total|0;
     fishData.days=(savedFish.days&&typeof savedFish.days==='object')?savedFish.days:{};
+    /* pending：還沒成功送到共享後端的釣魚成績，開頁時補送 */
+    fishData.pending=Array.isArray(savedFish.pending)?savedFish.pending.slice(0,50):[];
   }
 }catch(e){}
 function fishTodayKey(d){
@@ -5728,12 +5742,29 @@ function fmtWeight(kg){
   return kg<1? Math.max(1,Math.round(kg*1000))+' 克' : (Math.round(kg*100)/100)+' 公斤';
 }
 function fishBoardRows(){
-  if(sharedFishRows) return sharedFishRows.slice(); /* 共享榜優先 */
+  /* 共享榜＋本機今天的榜合併顯示：同名取隻數較大的一邊（自己的
+     成績兩邊都有，不重複計算），最大／最稀有取較好的那筆。
+     這樣後端回空榜、還沒同步到、或 POST 還在補送時，自己釣到
+     的名字都不會先出現又消失；其他人的成績照常從共享榜進來。 */
+  var byName={};
+  function addRow(r){
+    var cur=byName[r.name];
+    if(!cur){
+      byName[r.name]={name:r.name, count:r.count|0, big:r.big||null, rare:r.rare||null};
+      return;
+    }
+    if((r.count|0)>cur.count) cur.count=r.count|0;
+    if(r.big && (!cur.big || r.big.cm>cur.big.cm)) cur.big=r.big;
+    if(r.rare && (!cur.rare || r.rare.rank>cur.rare.rank)) cur.rare=r.rare;
+  }
+  if(sharedFishRows) sharedFishRows.forEach(addRow);
   var board=fishTodayBoard();
-  var rows=Object.keys(board).map(function(name){
+  Object.keys(board).forEach(function(name){
     var e=board[name];
-    return {name:name, count:e.count|0, big:e.big||null, rare:e.rare||null};
-  }).filter(function(r){ return r.count>0; });
+    addRow({name:name, count:e.count|0, big:e.big||null, rare:e.rare||null});
+  });
+  var rows=Object.keys(byName).map(function(name){ return byName[name]; })
+    .filter(function(r){ return r.count>0; });
   rows.sort(function(a,b){
     if(b.count!==a.count) return b.count-a.count;
     return ((b.big&&b.big.cm)||0)-((a.big&&a.big.cm)||0);
@@ -6079,6 +6110,48 @@ function fishReelAttempt(){
   setFishStatus('收竿！'+react.toFixed(2)+' 秒就拉起來了，魚躍出水面啦！');
   setFishAction('收竿中…',true,false);
 }
+/* 釣到魚送共享後端：成功（ok 不是 false）就從補送佇列移除，即使
+   回傳的 fishBoard 是空的也不重送，避免後端讀榜異常時重複寫入；
+   網路／HTTP 失敗才自動重試，試完還不行就留在佇列，下次開頁補送。
+   畫面榜單由本機＋共享合併顯示，補送期間名字不會消失。 */
+var fishPostInFlight={};
+function postFishCatch(payload, attempt){
+  attempt=attempt||0;
+  if(payload.cid) fishPostInFlight[payload.cid]=true;
+  postJSON(payload)
+    .then(function(d){
+      if(d && d.ok===false) throw new Error('fish post rejected');
+      if(payload.cid){
+        delete fishPostInFlight[payload.cid];
+        fishData.pending=fishData.pending.filter(function(p){ return p.cid!==payload.cid; });
+        saveFishData();
+      }
+      if(d && Array.isArray(d.fishBoard)) applyShared(d);
+      else syncShared().catch(function(){});
+      renderFishBoard();
+    })
+    .catch(function(){
+      if(attempt<2){
+        setTimeout(function(){ postFishCatch(payload, attempt+1); },
+                   attempt===0?2000:6000);
+      }else{
+        if(payload.cid) delete fishPostInFlight[payload.cid];
+        toast('釣魚成績暫時送不出去，先記在這台裝置，下次打開會自動補送');
+        renderFishBoard();
+      }
+    });
+}
+function flushPendingFish(){
+  /* 只補送今天的成績：昨天的補送會被後端算進今天的榜，直接丟棄 */
+  var today=fishTodayKey(), kept=[];
+  fishData.pending.forEach(function(p){
+    if(p && p.action==='fish' && p.date===today) kept.push(p);
+  });
+  if(kept.length!==fishData.pending.length){ fishData.pending=kept; saveFishData(); }
+  kept.slice().forEach(function(p){
+    if(!p.cid || !fishPostInFlight[p.cid]) postFishCatch(p, 0);
+  });
+}
 function fishCaught(){
   var name=fishPlayerName()||'小小釣手';
   var caught=pendingFish, f=caught.fish;
@@ -6095,15 +6168,18 @@ function fishCaught(){
   var shownCount=entry.count;
   if(sharedFishRows){
     for(var si=0;si<sharedFishRows.length;si++)
-      if(sharedFishRows[si].name===name){ shownCount=sharedFishRows[si].count+1; break; }
+      if(sharedFishRows[si].name===name){
+        shownCount=Math.max(entry.count, sharedFishRows[si].count+1); break;
+      }
   }
-  postJSON({action:'fish', name:name, fish:f.name, rarity:f.rarity.label,
-            len:caught.cm, weight:Math.round(caught.kg*100)/100})
-    .then(function(d){
-      if(d && Array.isArray(d.fishBoard)) applyShared(d);
-      else return syncShared();
-    })
-    .catch(function(){ toast('釣魚成績送不出去，排行榜等等會自動再試'); });
+  var fishPayload={action:'fish', name:name, fish:f.name, rarity:f.rarity.label,
+            len:caught.cm, weight:Math.round(caught.kg*100)/100,
+            date:fishTodayKey(),
+            cid:Date.now().toString(36)+'-'+Math.random().toString(36).slice(2,8)};
+  fishData.pending.push(fishPayload);
+  if(fishData.pending.length>50) fishData.pending=fishData.pending.slice(-50);
+  saveFishData(); /* 先進補送佇列，送成功才移除，關頁也不會丟成績 */
+  postFishCatch(fishPayload, 0);
   fishResultEl.innerHTML=
     '<div>'+fishSvg(f,'catch',false).replace('<svg ','<svg class="fr-svg" ')+'</div>'+
     '<span class="fr-chip" style="background:'+f.rarity.chip+'">'+f.rarity.label+'</span>'+
@@ -6154,6 +6230,7 @@ document.addEventListener('keydown', function(e){
   if(e.key==='Escape' && fishingOpen && document.activeElement!==fishNameInput) closeFishing();
 });
 renderFishPanel();
+flushPendingFish(); /* 上次沒送成功的釣魚成績，開頁先補送 */
 
 /* ---- 每幀更新：魚影游動、漣漪、浮標與釣魚計時 ---- */
 var pondRippleTimer=1.2;
@@ -6435,6 +6512,7 @@ document.addEventListener('visibilitychange', function(){
     resizeQueued=false; resize();
     tickCountdown();
     syncNow();
+    flushPendingFish(); /* 回前景也補送還沒送成功的釣魚成績 */
     if(!rafId) rafId=requestAnimationFrame(animate);
   }
 });
